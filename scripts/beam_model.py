@@ -37,7 +37,7 @@ DT_HOM = 40 # T difference between triple point and homogenous ice T - determine
 T_END = 220 # controls exopnential decay of condensate given by exp(beta/(T0-Te_end)*dT)
 # theta_e functions
 
-def lam(T,dT_hom = DT_HOM):
+def lam(T,dT_hom = None):
     """Ice fraction of condensate 
     
     Units: dimensionless
@@ -48,6 +48,8 @@ def lam(T,dT_hom = DT_HOM):
     Returns:
         f (fraction of ice)
     """    
+    if dT_hom is None:
+        dT_hom = DT_HOM
     T0 = 273.16
     T = np.asarray(T, dtype=float)
     f = np.zeros(T.shape)
@@ -326,7 +328,7 @@ def comp_s(T,p,qv,ql,qi,rv = RV,rd=RD,cl=CL,ci=CI,Tr=T0,cpd=CPD):
     return s
 
 
-def beam_model_calc(T_init,p,qt,T_env,q_env,mix_coeff,gam=1,abs_tol = 1e-3,loss_type = 'fractional',cap=0,beta = np.log(10e3)/(T0 - T_END),cl=CL,ci=CI,cpd=CPD):
+def beam_model_calc(T_init,p,qt,T_env,q_env,mix_coeff,gam=1,abs_tol = 1e-3,loss_type = 'fractional',cap=0,print_diags = False, beta = np.log(10e3)/(T0 - T_END),cl=CL,ci=CI,cpd=CPD):
     """Entraining plume calculation, assuming pressure decreasing with index.
     
     Input: 
@@ -379,13 +381,23 @@ def beam_model_calc(T_init,p,qt,T_env,q_env,mix_coeff,gam=1,abs_tol = 1e-3,loss_
     
         dqc = 0
 
+        # if loss_type=='fractional':
+        #     dql = (1-gam)*(ql_pre - ql[a])
+        #     dqi = (1-gam)*(qi_pre - qi[a])
+        #     dqc = dql + dqi
+        #     ql[a+1] = ql[a] + gam*(ql_pre - ql[a])
+        #     qi[a+1] = qi[a] + gam*(qi_pre - qi[a])
         if loss_type=='fractional':
-            dql = (1-gam)*(ql_pre - ql[a])
-            dqi = (1-gam)*(qi_pre - qi[a])
-            dqc = dql + dqi
-            ql[a+1] = ql[a] + gam*(ql_pre - ql[a])
-            qi[a+1] = qi[a] + gam*(qi_pre - qi[a])
+            qc_pre = ql_pre + qi_pre          # equilibrium condensate after mixing
+            qc_old = ql[a] + qi[a]            # condensate carried from the previous level
+            # dqc = (1-gam)*(qc_pre - qc_old)   # shed: fraction (1-gam) of the net new condensate
+            dqc = (1-gam)*max(qc_pre - qc_old, 0.0)
+            lam_T = float(lam(Tp[a+1]))       # ice fraction at the current temperature
+            dql = (1-lam_T)*dqc               # shed in proportion to the equilibrium partition
+            dqi = lam_T*dqc
 
+            ql[a+1] = (1-lam_T)*(qc_pre - dqc)   # retained condensate keeps the lam(T) partition
+            qi[a+1] =     lam_T*(qc_pre - dqc)
         elif loss_type=='decay':
             if Tp[a+1]>T0:
                 dql = (1-gam)*(ql_pre - ql[a])
@@ -460,10 +472,314 @@ def beam_model_calc(T_init,p,qt,T_env,q_env,mix_coeff,gam=1,abs_tol = 1e-3,loss_
         qt = qv[a+1] + ql[a+1] + qi[a+1]
         
         cpl_new = cpd + (cl-cpd)*qt
+        T_pre_adj = Tp[a+1]
+        s_check = comp_s(
+            Tp[a+1], p[a+1],
+            qv[a+1], ql[a+1], qi[a+1]
+        )
         
-        Tp[a+1],qv[a+1],ql[a+1],qi[a+1] = inv_T_s(s_new,p[a+1],qt,T_guess = Tp[a+1],abs_tol=1e-5)
+        qv_eq, ql_eq, qi_eq = q_scheme(
+            Tp[a+1], p[a+1], qt
+        )
+        if print_diags==True:
+            print(
+                f"p={p[a+1]/100:.1f}, "
+                f"dqc={dqc:.3e}, "
+                f"ds_err={s_check-s_new:.3e}, "
+                f"dqv_err={qv[a+1]-qv_eq:.3e}, "
+                f"dql_err={ql[a+1]-ql_eq:.3e}, "
+                f"dqi_err={qi[a+1]-qi_eq:.3e}"
+            )
 
+    
+        # STEP 5 
+        Tp[a+1],qv[a+1],ql[a+1],qi[a+1] = inv_T_s(s_new,p[a+1],qt,T_guess = Tp[a+1],abs_tol=1e-5)
+        
         ep[a+1] = T0*np.exp(s_new/cpl_new)
         s[a+1] = s_new
+        dT_adj = Tp[a+1] - T_pre_adj
+        if print_diags==True:
+            if abs(dT_adj) > 1e-8:
+                print(f"p={p[a+1]/100:.1f}, dT_adj={dT_adj:.8e}")
 
     return ep,Tp,qv,ql,qi
+
+
+
+
+def sip_window(T, t_warm=268.15, t_cold=248.15, width=1.5):
+    """Smooth SIP-active temperature window (defaults: -5 to -25 deg C)."""
+    T = np.asarray(T, dtype=float)
+    colder_than_warm_edge = 1.0 / (1.0 + np.exp((T - t_warm) / width))
+    warmer_than_cold_edge = 1.0 / (1.0 + np.exp((t_cold - T) / width))
+    return colder_than_warm_edge * warmer_than_cold_edge
+
+
+def lam_sip(T, sip_strength=0.0, **window_kwargs):
+    """Ice mass fraction with SIP-like enhancement in the mixed-phase region.
+
+    sip_strength=0 reproduces the original lam(T).
+    sip_strength=1 drives the condensate toward all ice in the SIP window.
+    """
+    f0 = lam(T)
+    activity = np.clip(sip_strength, 0.0, 1.0) * sip_window(T, **window_kwargs)
+    return np.clip(f0 + activity * (1.0 - f0), 0.0, 1.0)
+
+
+def eval_qs_sip(T, p, qt=0.0, sip_strength=0.0, **window_kwargs):
+    """Mixed-phase saturation humidity using the SIP-enhanced ice fraction."""
+    fice = lam_sip(T, sip_strength=sip_strength, **window_kwargs)
+    return (
+        (1.0 - fice) * eval_q(eval_es(T), p, qt)
+        + fice * eval_q(eval_esi(T), p, qt)
+    )
+
+
+def q_scheme_sip(T, p, qt, sip_strength=0.0, **window_kwargs):
+    """Partition total water using SIP-enhanced mixed-phase glaciation."""
+    qs = max(float(eval_qs_sip(
+        T, p, qt, sip_strength=sip_strength, **window_kwargs
+    )), 0.0)
+    qc = qt - qs
+
+    if qc > 0.0:
+        qv = qs
+        fice = float(lam_sip(
+            T, sip_strength=sip_strength, **window_kwargs
+        ))
+        qi = fice * qc
+        ql = (1.0 - fice) * qc
+    else:
+        qv, ql, qi = qt, 0.0, 0.0
+
+    return qv, ql, qi
+
+
+def comp_s_sip(
+    T, p, qv, ql, qi, sip_strength=0.0,
+    rv=RV, rd=RD, cl=CL, ci=CI, Tr=T0, cpd=CPD,
+    **window_kwargs,
+):
+    """Composite specific entropy consistent with the SIP phase partition."""
+    qt = qv + ql + qi
+    eps = rd / rv
+    e = p * qv / (qv + eps * (1.0 - qt))
+    fice = lam_sip(T, sip_strength=sip_strength, **window_kwargs)
+    es = (1.0 - fice) * eval_es(T) + fice * eval_esi(T)
+    re = (1.0 - qt) * rd
+    r = re + rv * qv
+
+    sd = cpd * np.log(T / Tr) - rd * np.log(p / p0 * re / r)
+    svsl = lv(T) / T
+    svssv = rv * np.log(es / e)
+    slsi = (cl - ci) * np.log(T / T0) + LF0 / T0
+    sl = cl * np.log(T / Tr)
+    return (1.0 - qt) * sd + qt * sl + qv * svsl - qi * slsi + qv * svssv
+
+
+def inv_T_s_sip(
+    s0, p, qt, sip_strength=0.0, T_guess=280.0,
+    abs_tol=1e-5, max_iter=10000, **window_kwargs,
+):
+    """Invert temperature at fixed entropy with SIP-enhanced phase partition."""
+    T = float(T_guess)
+    for _ in range(max_iter):
+        q = q_scheme_sip(
+            T, p, qt, sip_strength=sip_strength, **window_kwargs
+        )
+        s_here = comp_s_sip(
+            T, p, *q, sip_strength=sip_strength, **window_kwargs
+        )
+
+        dT = 1e-3
+        q_hi = q_scheme_sip(
+            T + dT, p, qt, sip_strength=sip_strength, **window_kwargs
+        )
+        q_lo = q_scheme_sip(
+            T - dT, p, qt, sip_strength=sip_strength, **window_kwargs
+        )
+        s_hi = comp_s_sip(
+            T + dT, p, *q_hi, sip_strength=sip_strength, **window_kwargs
+        )
+        s_lo = comp_s_sip(
+            T - dT, p, *q_lo, sip_strength=sip_strength, **window_kwargs
+        )
+        dsdT = (s_hi - s_lo) / (2.0 * dT)
+        err = (s_here - s0) / dsdT
+        T -= err
+        if abs(err) < abs_tol:
+            break
+    else:
+        raise RuntimeError("inv_T_s_sip did not converge")
+
+    return T, *q_scheme_sip(
+        T, p, qt, sip_strength=sip_strength, **window_kwargs
+    )
+
+
+def beam_model_calc_sip(
+    T_init,
+    p,
+    qt,
+    T_env,
+    q_env,
+    mix_coeff,
+    gam=1.0,
+    sip_strength=0.0,
+    sip_ice_retention=None,
+    sip_t_warm=268.15,
+    sip_t_cold=248.15,
+    sip_width=1.5,
+    abs_tol=1e-5,
+    return_diagnostics=False,
+    cl=CL,
+    ci=CI,
+    cpd=CPD,
+):
+    """Entraining plume with a simple secondary-ice sensitivity.
+
+    Parameters added to the original calculation
+    ---------------------------------------------
+    sip_strength : float in [0, 1]
+        Extra glaciation in the SIP-active temperature range.  Zero recovers
+        the original phase partition.  One pushes available mixed-phase
+        condensate toward ice.
+    sip_ice_retention : float in [0, 1] or None
+        Retention efficiency for newly formed ice where SIP is active.
+        Larger values mimic numerous small crystals that remain suspended;
+        smaller values mimic efficient growth and precipitation fallout.
+        None uses ``gam`` for both liquid and ice.
+
+    Notes
+    -----
+    The model still predicts bulk liquid and ice mass, not ice number.  SIP is
+    represented only by (1) enhanced freezing and (2) altered ice retention.
+    """
+    p = np.asarray(p, dtype=float)
+    T_env = np.asarray(T_env, dtype=float)
+    q_env = np.asarray(q_env, dtype=float)
+    mix_coeff = np.asarray(mix_coeff, dtype=float)
+    if not (p.shape == T_env.shape == q_env.shape):
+        raise ValueError("p, T_env, and q_env must have the same shape")
+    if mix_coeff.shape[0] < p.shape[0] - 1:
+        raise ValueError("mix_coeff must have at least len(p)-1 values")
+    if not 0.0 <= gam <= 1.0:
+        raise ValueError("gam must lie between 0 and 1")
+    if sip_ice_retention is None:
+        sip_ice_retention = gam
+    if not 0.0 <= sip_ice_retention <= 1.0:
+        raise ValueError("sip_ice_retention must lie between 0 and 1")
+
+    window_kwargs = dict(
+        t_warm=sip_t_warm, t_cold=sip_t_cold, width=sip_width
+    )
+    nlev = p.size
+    Tp = np.full(nlev, np.nan)
+    ep = np.full(nlev, np.nan)
+    qv = np.zeros(nlev)
+    ql = np.zeros(nlev)
+    qi = np.zeros(nlev)
+    s = np.zeros(nlev)
+    fallout = np.zeros(nlev)
+
+    s_env = comp_s(T_env, p, q_env, 0.0, 0.0)
+    qt_plume = float(qt)
+    Tp[0] = T_init
+    qv[0], ql[0], qi[0] = q_scheme_sip(
+        Tp[0], p[0], qt_plume,
+        sip_strength=sip_strength, **window_kwargs,
+    )
+    s[0] = comp_s_sip(
+        Tp[0], p[0], qv[0], ql[0], qi[0],
+        sip_strength=sip_strength, **window_kwargs,
+    )
+    cpl = cpd + (cl - cpd) * qt_plume
+    ep[0] = T0 * np.exp(s[0] / cpl)
+
+    for a in range(nlev - 1):
+        dp = p[a + 1] - p[a]
+        s_mixed = s[a] + mix_coeff[a] * (s_env[a] - s[a]) * dp
+        qt_mixed = qt_plume + mix_coeff[a] * (q_env[a] - qt_plume) * dp
+
+        T_pre, qv_pre, ql_pre, qi_pre = inv_T_s_sip(
+            s_mixed,
+            p[a + 1],
+            qt_mixed,
+            sip_strength=sip_strength,
+            T_guess=Tp[a],
+            abs_tol=abs_tol,
+            **window_kwargs,
+        )
+
+        # Only newly produced condensate is eligible for this fractional
+        # fallout step.  This avoids treating liquid-to-ice conversion as new
+        # condensate mass.
+        qc_pre = ql_pre + qi_pre
+        qc_old = ql[a] + qi[a]
+        new_qc = max(qc_pre - qc_old, 0.0)
+        fice = float(lam_sip(
+            T_pre, sip_strength=sip_strength, **window_kwargs
+        ))
+        activity = float(
+            np.clip(sip_strength, 0.0, 1.0)
+            * sip_window(T_pre, **window_kwargs)
+        )
+        gam_i = gam + activity * (sip_ice_retention - gam)
+
+        dql = (1.0 - gam) * (1.0 - fice) * new_qc
+        dqi = (1.0 - gam_i) * fice * new_qc
+        dqc = min(dql + dqi, qc_pre)
+        ql_ret = max(ql_pre - dql, 0.0)
+        qi_ret = max(qi_pre - dqi, 0.0)
+        fallout[a + 1] = dqc
+
+        s_pre = comp_s_sip(
+            T_pre, p[a + 1], qv_pre, ql_pre, qi_pre,
+            sip_strength=sip_strength, **window_kwargs,
+        )
+        sl = cl * np.log(T_pre / T0)
+        slsi = (cl - ci) * np.log(T_pre / T0) + LF0 / T0
+        ds_removed = sl * (dql + dqi) - slsi * dqi
+
+        dry_fraction = 1.0 - dqc
+        if dry_fraction <= 0.0:
+            raise ValueError("Fallout removed all parcel mass")
+        s_new = (s_pre - ds_removed) / dry_fraction
+        qv_new = qv_pre / dry_fraction
+        ql_new = ql_ret / dry_fraction
+        qi_new = qi_ret / dry_fraction
+        qt_plume = qv_new + ql_new + qi_new
+
+        Tp[a + 1], qv[a + 1], ql[a + 1], qi[a + 1] = inv_T_s_sip(
+            s_new,
+            p[a + 1],
+            qt_plume,
+            sip_strength=sip_strength,
+            T_guess=T_pre,
+            abs_tol=abs_tol,
+            **window_kwargs,
+        )
+        s[a + 1] = s_new
+        cpl_new = cpd + (cl - cpd) * qt_plume
+        ep[a + 1] = T0 * np.exp(s_new / cpl_new)
+
+    if not return_diagnostics:
+        return ep, Tp, qv, ql, qi
+
+    delta = RV / RD - 1.0
+    thermal = g * (Tp - T_env) / T_env
+    vapor = g * delta * (qv - q_env)
+    loading = -g * (ql + qi)
+    diagnostics = {
+        "buoyancy": thermal + vapor + loading,
+        "thermal_buoyancy": thermal,
+        "vapor_buoyancy": vapor,
+        "loading_buoyancy": loading,
+        "sip_activity": np.clip(sip_strength, 0.0, 1.0)
+        * sip_window(Tp, **window_kwargs),
+        "ice_fraction": lam_sip(
+            Tp, sip_strength=sip_strength, **window_kwargs
+        ),
+        "fallout": fallout,
+    }
+    return ep, Tp, qv, ql, qi, diagnostics
