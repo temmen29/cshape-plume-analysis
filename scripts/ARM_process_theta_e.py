@@ -180,12 +180,13 @@ for a,m in enumerate(f_dir):
         e = Es*rh[i]/100
         es_full[t_count + i] = Es
         # w = e*epsilon/(lev-e)#epsilon*Es*rh[i]/100/lev
-        q_temp = eval_q(e,lev)
+        q_temp = eval_q(e,lev) # mixing ratio
 
-        # q_temp = w/(w+1)
+        q_temp = q_temp/(q_temp+1) #specific humidity
         q_temp[q_temp<0] = np.nan
         q[t_count+i,:] = q_temp
-        qs = eval_qs(ta[i,uft_ind],lev[uft_ind])
+        qs = eval_qs(ta[i,uft_ind],lev[uft_ind]) # mixing ratio
+        qs = qs/(qs+1) # saturation specific humidity
         qs_col = eval_qs(ta[i,bl_t:uft_ind],lev[bl_t:uft_ind])
         
         theta_e_temp = eval_theta_e(ta[i],q_temp,0,0,lev)
